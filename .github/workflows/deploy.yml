@@ -1,0 +1,92 @@
+# Workflow of the public install page repo (OTA_REPO), copied there as
+# .github/workflows/deploy.yml. The repo holds only encrypted packages
+# (ios.bin, android.bin) pushed by tool/ota_publish.py; this decrypts them
+# with the secret OTA_KEY and publishes them on GitHub Pages (Settings >
+# Pages > Source: GitHub Actions). Both packages fill the same folder, whose
+# name comes from the key: one page for iOS and Android. The site has no
+# index, so the page is only found with its link.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write # deletes the uploaded site once deployed
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Decrypt
+        env:
+          OTA_KEY: ${{ secrets.OTA_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$OTA_KEY" ] || { echo "::error::Secret OTA_KEY is missing"; exit 1; }
+          site="$RUNNER_TEMP/site" x="$RUNNER_TEMP/x"
+          mkdir -p "$site"
+          found=0 ok=0
+          for f in *.bin; do
+            [ -f "$f" ] || continue
+            found=$((found + 1))
+            rm -rf "$x" && mkdir -p "$x"
+            # A package made with another key (an old one) is left out.
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:OTA_KEY -in "$f" 2>/dev/null |
+              tar -xz -C "$x" --no-same-owner 2>/dev/null; then
+              echo "::warning::$f: cannot decrypt with this OTA_KEY, left out"
+              continue
+            fi
+            for d in "$x"/*; do
+              name="$(basename "$d")"
+              # Folder names are the secret part of the links: never in the log.
+              echo "::add-mask::$name"
+              case "$name" in *[!0-9a-z]* | ?????? | ????? | ???? | ??? | ?? | ?)
+                echo "::error::Unexpected entry in $f"; exit 1 ;; esac
+              [ -d "$d" ] || { echo "::error::Unexpected entry in $f"; exit 1; }
+            done
+            # Only plain files and folders: no link may point out of the site.
+            if [ -n "$(find "$x" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+              echo "::error::Links in $f"; exit 1
+            fi
+            # Merge: ios.bin and android.bin share the page folder.
+            cp -R "$x"/. "$site"/
+            ok=$((ok + 1))
+            echo "$f: decrypted"
+          done
+          if [ "$found" -gt 0 ] && [ "$ok" -eq 0 ]; then
+            echo "::error::No package could be decrypted: the OTA_KEY secrets of the two repos differ?"
+            exit 1
+          fi
+          printf 'User-agent: *\nDisallow: /\n' > "$site/robots.txt"
+          touch "$site/.nojekyll"
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+          retention-days: 1
+
+      - uses: actions/deploy-pages@v5
+
+      # Artifacts of a public repo can be downloaded by anyone signed in.
+      - name: Delete the uploaded site
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "Deleted artifact $id"
+          done
